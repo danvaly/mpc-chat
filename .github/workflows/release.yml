@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number (e.g. 1.0.0)'
+        required: true
+        type: string
+
+env:
+  SCHEME: MPCChat
+  BUNDLE_ID: com.meshchat.app
+
+jobs:
+  build-and-archive:
+    name: Build & Archive
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 15
+        run: sudo xcode-select -s /Applications/Xcode_15.2.app
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Building version: $VERSION"
+
+      - name: Run tests before release
+        run: swift test -v --parallel
+
+      - name: Build release packages
+        run: |
+          swift build -c release -v
+          echo "Swift package release build successful"
+
+      - name: Archive build artifacts
+        run: |
+          mkdir -p artifacts
+          # Package the Swift modules
+          tar -czf artifacts/MPCChat-${{ steps.version.outputs.version }}-sources.tar.gz \
+            Sources/ Tests/ Package.swift MPCChat/
+          echo "Artifacts packaged"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MPCChat-${{ steps.version.outputs.version }}
+          path: artifacts/
+          retention-days: 90
+
+  create-release:
+    name: Create GitHub Release
+    needs: build-and-archive
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: MPCChat-${{ github.ref_name }}
+          path: artifacts/
+
+      - name: Create release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # App Store deployment job (requires provisioning profile and certificates)
+  # Uncomment and configure when ready for App Store submission
+  # deploy-testflight:
+  #   name: Deploy to TestFlight
+  #   needs: build-and-archive
+  #   runs-on: macos-14
+  #   if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-beta')
+  #   steps:
+  #     - name: Checkout
+  #       uses: actions/checkout@v4
+  #
+  #     - name: Install certificates
+  #       uses: apple-actions/import-codesign-certs@v2
+  #       with:
+  #         p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
+  #         p12-password: ${{ secrets.CERTIFICATES_PASSWORD }}
+  #
+  #     - name: Install provisioning profile
+  #       uses: apple-actions/download-provisioning-profiles@v1
+  #       with:
+  #         bundle-id: ${{ env.BUNDLE_ID }}
+  #         issuer-id: ${{ secrets.APPSTORE_ISSUER_ID }}
+  #         api-key-id: ${{ secrets.APPSTORE_KEY_ID }}
+  #         api-private-key: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+  #
+  #     - name: Build and archive
+  #       run: |
+  #         xcodebuild archive \
+  #           -scheme ${{ env.SCHEME }} \
+  #           -archivePath $RUNNER_TEMP/MPCChat.xcarchive \
+  #           -destination 'generic/platform=iOS' \
+  #           CODE_SIGNING_ALLOWED=YES
+  #
+  #     - name: Export IPA
+  #       run: |
+  #         xcodebuild -exportArchive \
+  #           -archivePath $RUNNER_TEMP/MPCChat.xcarchive \
+  #           -exportPath $RUNNER_TEMP/export \
+  #           -exportOptionsPlist ExportOptions.plist
+  #
+  #     - name: Upload to TestFlight
+  #       uses: apple-actions/upload-testflight-build@v1
+  #       with:
+  #         app-path: $RUNNER_TEMP/export/MPCChat.ipa
+  #         issuer-id: ${{ secrets.APPSTORE_ISSUER_ID }}
+  #         api-key-id: ${{ secrets.APPSTORE_KEY_ID }}
+  #         api-private-key: ${{ secrets.APPSTORE_PRIVATE_KEY }}
